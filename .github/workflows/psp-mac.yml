@@ -1,0 +1,44 @@
+# korys kool konsoles: builds the PSP app's emulator (PPSSPP + the family's home screen) for Apple-chip Macs.
+# make-psp-app on sophia dresses it as the PSP app.
+name: psp-mac
+
+on:
+  push:
+    branches: [psp]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Tools
+        run: brew install ninja
+      - name: "Configure, tuned for Apple M-series (-mcpu=apple-m2)"
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_C_FLAGS=-mcpu=apple-m2 -DCMAKE_CXX_FLAGS=-mcpu=apple-m2 \
+            -DUSE_DISCORD=OFF -DUNITTEST=OFF -DHEADLESS=OFF -DUSE_SYSTEM_FFMPEG=OFF
+      - name: Build
+        run: cmake --build build --target PPSSPPSDL
+      - name: Check the app carries everything it needs
+        run: |
+          app=$(find build -maxdepth 2 -name "PPSSPPSDL.app" -type d | head -1)
+          echo "app: $app"
+          ls "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources" | head -60
+          if otool -L "$app/Contents/MacOS/PPSSPPSDL" | grep -E "/opt/homebrew|/usr/local"; then
+            echo "the app still points outside itself"; exit 1
+          fi
+      - name: Pack
+        run: |
+          app=$(find build -maxdepth 2 -name "PPSSPPSDL.app" -type d | head -1)
+          ditto -c -k --keepParent "$app" psp-macos-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: psp-macos-arm64
+          path: psp-macos-arm64.zip
+          retention-days: 14
