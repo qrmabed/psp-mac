@@ -1628,6 +1628,9 @@ list(APPEND NativeAppSource
 	UI/MainScreen.cpp
 	UI/KorysHome.cpp
 	UI/KorysHome.h
+	UI/KorysMods.cpp
+	UI/KorysMods.h
+	UI/KorysBridge.h
 	UI/GameBrowser.h
 	UI/GameBrowser.cpp
 	UI/MiscScreens.h

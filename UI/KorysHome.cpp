@@ -4,12 +4,15 @@
 #include "UI/KorysHome.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef __APPLE__
@@ -25,13 +28,20 @@
 #include "Common/System/System.h"
 #include "Common/TimeUtil.h"
 #include "Common/UI/Context.h"
+#include "Common/UI/PopupScreens.h"
 #include "Common/UI/Screen.h"
+#include "Common/UI/View.h"
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
+#include "Core/Core.h"
 #include "Core/HW/Display.h"
 #include "Core/Loaders.h"
+#include "Core/System.h"
 #include "UI/EmuScreen.h"
 #include "UI/GameInfoCache.h"
+#include "UI/KorysMods.h"
+
+extern ScreenManager *g_screenManager;
 
 namespace Korys {
 
@@ -275,7 +285,46 @@ HomeView *s_home = nullptr;
 // PPSSPP rebuilds its views (start-up, resizes), which would lose it.
 std::string s_testPath;
 double s_testAt = 0;
+
+// work handed to the interface thread (menus and drops come on the Mac's main thread, controllers from SDL)
+std::mutex s_uiMutex;
+std::vector<std::function<void()>> s_uiQueue;
+
+// a file being dragged over the window (the Mac's drag hooks), in interface units
+std::mutex s_dragMutex;
+bool s_dragOver = false;
+float s_dragX = -1, s_dragY = -1;
+double s_dragAt = 0;
+
+// a game to play once Home is back (picked or dropped while another game ran)
+std::string s_pendingPlay;
+
+std::mutex s_padMutex;
+std::map<int, std::string> s_players;
+
+std::atomic<bool> s_gameRunning{false};
+std::atomic<int> s_gameRequest{0};
+
+// Popups (the tile menu) last shown: the test steps pick from them.
+std::vector<PopupItem> s_lastPopup;
+
+bool IsGameFile(const std::string &path) {
+	const std::string ext = Lower(Path(path).GetFileExtension());
+	for (const char *e : kExtensions)
+		if (ext == std::string(".") + e)
+			return true;
+	return Mods::IsGameFolder(path);
+}
+
+std::string StemOf(const std::string &path) {
+	std::string name = Path(path).GetFilename();
+	const size_t dot = name.rfind('.');
+	if (dot != std::string::npos && dot > 0 && !File::IsDirectory(Path(path)))
+		name.resize(dot);
+	return name;
+}
 }  // namespace
+
 
 // ---- play log --------------------------------------------------------------------------------------------------------
 
@@ -365,10 +414,256 @@ void PerfStop() {
 }
 
 void RequestPlay(const std::string &path) {
-	if (s_home)
+	if (s_home) {
 		s_home->Play(Path(path));
-	else
-		System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, path);
+	} else {
+		// a game is running: it stops, and Home plays the new one (logged, remembered, with the launch)
+		s_pendingPlay = path;
+		System_PostUIMessage(UIMessage::REQUEST_GAME_STOP);
+	}
+}
+
+void RunOnUI(std::function<void()> fn) {
+	std::lock_guard<std::mutex> guard(s_uiMutex);
+	s_uiQueue.push_back(std::move(fn));
+}
+
+namespace {
+// KONSOLE_TEST_STEPS="2:pad=Name,3:drag=0,4:drop=/path|0,5:menu=0,5.5:pick=1,8:cmd=pause,..." (seconds after
+// open): test aid for the hidden test screen; drives the same code paths the Mac's drags, menus and pads use.
+struct TestStep {
+	double at;
+	std::string what, arg;
+};
+std::vector<TestStep> s_steps;
+double s_stepsStart = -1;
+
+void RunTestStep(const TestStep &step);
+
+void ParseTestSteps() {
+	const char *env = getenv("KONSOLE_TEST_STEPS");
+	if (!env || !*env)
+		return;
+	std::string all = env;
+	size_t start = 0;
+	while (start < all.size()) {
+		size_t end = all.find(',', start);
+		if (end == std::string::npos)
+			end = all.size();
+		const std::string item = all.substr(start, end - start);
+		const size_t colon = item.find(':'), eq = item.find('=');
+		if (colon != std::string::npos) {
+			TestStep st;
+			st.at = atof(item.substr(0, colon).c_str());
+			st.what = item.substr(colon + 1, (eq == std::string::npos ? item.size() : eq) - colon - 1);
+			st.arg = eq == std::string::npos ? "" : item.substr(eq + 1);
+			s_steps.push_back(st);
+		}
+		start = end + 1;
+	}
+}
+}  // namespace
+
+void UITick() {
+	std::vector<std::function<void()>> work;
+	{
+		std::lock_guard<std::mutex> guard(s_uiMutex);
+		work.swap(s_uiQueue);
+	}
+	for (auto &fn : work)
+		fn();
+	// Game > Resume while PPSSPP's pause menu (or settings) is over the game: close it, as Esc does. The game screen
+	// takes the other requests itself (it only runs while it's on top).
+	if (s_gameRunning && s_gameRequest == (int)GameRequest::Pause && g_screenManager) {
+		Screen *top = g_screenManager->topScreen();
+		if (top && !dynamic_cast<EmuScreen *>(top)) {
+			s_gameRequest = 0;
+			if (UIScreen *ui = dynamic_cast<UIScreen *>(top))
+				ui->TriggerFinish(DR_BACK);
+		}
+	}
+	if (s_stepsStart < 0) {
+		s_stepsStart = time_now_d();
+		ParseTestSteps();
+	}
+	while (!s_steps.empty() && time_now_d() - s_stepsStart >= s_steps.front().at) {
+		const TestStep step = s_steps.front();
+		s_steps.erase(s_steps.begin());
+		RunTestStep(step);
+	}
+}
+
+void Dropped(const std::string &path, float x, float y) {
+	{
+		// the Mac's drag hooks know where it was let go better than the mouse does
+		std::lock_guard<std::mutex> guard(s_dragMutex);
+		if (s_dragX >= 0 && time_now_d() - s_dragAt < 1.0) {
+			x = s_dragX;
+			y = s_dragY;
+		}
+		s_dragOver = false;
+	}
+	RunOnUI([path, x, y] {
+		if (s_home)
+			s_home->Drop(path, x, y);
+		else if (IsGameFile(path))
+			RequestPlay(path);  // dropped on a running game: that game stops, the new one plays
+	});
+}
+
+void DragOver(bool over, float x, float y) {
+	std::lock_guard<std::mutex> guard(s_dragMutex);
+	s_dragOver = over;
+	if (x >= 0) {
+		s_dragX = x;
+		s_dragY = y;
+		s_dragAt = time_now_d();
+	}
+}
+
+void PadEvent(int player, const std::string &name, bool connected) {
+	{
+		std::lock_guard<std::mutex> guard(s_padMutex);
+		if (connected)
+			s_players[player] = name;
+		else
+			s_players.erase(player);
+	}
+	Log("controller player=" + std::to_string(player) + " name=" + Quote(name) + " event=" +
+	    (connected ? "connected" : "disconnected"));
+	RunOnUI([player, name, connected] {
+		if (s_home)
+			s_home->ShowStatus(connected ? "Player " + std::to_string(player) + ": " + name : name + " disconnected", false);
+	});
+}
+
+std::vector<std::string> Players() {
+	std::lock_guard<std::mutex> guard(s_padMutex);
+	std::vector<std::string> out;
+	for (const auto &[player, name] : s_players)
+		out.push_back("Player " + std::to_string(player) + ": " + name);
+	return out;
+}
+
+// ---- the menu bar -----------------------------------------------------------------------------------------------------
+
+std::vector<Menu> MenuBar() {
+	return {
+		{"PSP", {{"About PSP", "", 0, Cmd::About},
+		         {"", "", 0, Cmd::Separator},
+		         {"Settings…", ",", MOD_CMD, Cmd::Settings},
+		         {"", "", 0, Cmd::Separator},
+		         {"Hide PSP", "h", MOD_CMD, Cmd::Hide},
+		         {"Hide Others", "h", MOD_CMD | MOD_ALT, Cmd::HideOthers},
+		         {"Show All", "", 0, Cmd::ShowAll},
+		         {"", "", 0, Cmd::Separator},
+		         {"Quit PSP", "q", MOD_CMD, Cmd::Quit}}},
+		{"File", {{"Open Game…", "o", MOD_CMD, Cmd::OpenGame},
+		          {"Show Saves in Finder", "", 0, Cmd::ShowSaves}}},
+		{"Game", {{"Pause", "p", MOD_CMD, Cmd::Pause},
+		          {"Restart", "r", MOD_CMD, Cmd::Restart},
+		          {"", "", 0, Cmd::Separator},
+		          {"Save State", "s", MOD_CMD, Cmd::SaveState},
+		          {"Load State", "l", MOD_CMD, Cmd::LoadState},
+		          {"", "", 0, Cmd::Separator},
+		          {"Back to Home", ".", MOD_CMD, Cmd::BackToHome}}},
+		// PSP has no rumble: no Rumble item
+		{"Controls", {{"", "", 0, Cmd::Players},
+		              {"", "", 0, Cmd::Separator},
+		              {"Controller Settings…", "", 0, Cmd::ControllerSettings}}},
+		{"Window", {{"Minimize", "m", MOD_CMD, Cmd::Minimize},
+		            {"Enter Full Screen", "f", MOD_CMD | MOD_CTRL, Cmd::FullScreen}}},
+	};
+}
+
+bool GameRunning() {
+	return s_gameRunning;
+}
+
+void SetGameRunning(bool running) {
+	s_gameRunning = running;
+}
+
+GameRequest TakeGameRequest() {
+	return (GameRequest)s_gameRequest.exchange(0);
+}
+
+bool GamePaused() {
+	return s_gameRunning && (Core_IsStepping() || GetUIState() == UISTATE_PAUSEMENU);
+}
+
+std::string SettingsFolder() {
+	return g_Config.memStickDirectory.ToString();
+}
+
+void OpenFolder(const std::string &path) {
+#ifdef __APPLE__
+	OpenFolderMac(path);  // the folder itself in the Finder
+#else
+	System_ShowFileInFolder(Path(path));
+#endif
+}
+
+void MenuRun(Cmd cmd) {
+	Log(std::string("menu ") + [cmd] {
+		switch (cmd) {
+		case Cmd::Settings: return "settings";
+		case Cmd::OpenGame: return "open";
+		case Cmd::ShowSaves: return "saves";
+		case Cmd::Pause: return "pause";
+		case Cmd::Restart: return "restart";
+		case Cmd::SaveState: return "save_state";
+		case Cmd::LoadState: return "load_state";
+		case Cmd::BackToHome: return "home";
+		case Cmd::ControllerSettings: return "controllers";
+		case Cmd::FullScreen: return "full_screen";
+		default: return "other";
+		}
+	}());
+	const bool game = s_gameRunning;
+	switch (cmd) {
+	case Cmd::Settings:
+		System_PostUIMessage(UIMessage::SHOW_SETTINGS);  // PPSSPP's own settings screen (GameSettingsScreen)
+		break;
+	case Cmd::ControllerSettings:
+		System_PostUIMessage(UIMessage::SHOW_CONTROL_MAPPING);  // PPSSPP's own ControlMappingScreen
+		break;
+	case Cmd::OpenGame:
+		System_BrowseForFile(NON_EPHEMERAL_TOKEN, "Pick a PSP game", BrowseFileType::BOOTABLE,
+		                     [](const std::string &value, int) { RequestPlay(value); });
+		break;
+	case Cmd::ShowSaves:
+		OpenFolder(SettingsFolder());
+		break;
+	case Cmd::Pause:
+		if (game)
+			s_gameRequest = (int)GameRequest::Pause;
+		break;
+	case Cmd::Restart:
+		if (game) {
+			System_PostUIMessage(UIMessage::REQUEST_GAME_RESET);
+			Core_Resume();
+		}
+		break;
+	case Cmd::SaveState:
+		if (game)
+			s_gameRequest = (int)GameRequest::SaveState;
+		break;
+	case Cmd::LoadState:
+		if (game)
+			s_gameRequest = (int)GameRequest::LoadState;
+		break;
+	case Cmd::BackToHome:
+		if (game)
+			System_PostUIMessage(UIMessage::REQUEST_GAME_STOP);
+		break;
+	case Cmd::FullScreen:
+		g_Config.bFullScreen = !g_Config.bFullScreen;
+		System_ApplyFullscreenState();
+		break;
+	default:
+		break;  // About, Hide..., Quit, Minimize: the Mac's own (CocoaBarItems.mm)
+	}
 }
 
 // ---- the home screen -------------------------------------------------------------------------------------------------
@@ -383,6 +678,11 @@ HomeView::HomeView(ScreenManager *screenManager, RequesterToken token)
 		tested = true;
 		s_testPath = test;
 		s_testAt = time_now_d() + 6.0;
+	}
+	if (!s_pendingPlay.empty()) {  // picked or dropped while a game ran: it plays now
+		const std::string path = s_pendingPlay;
+		s_pendingPlay.clear();
+		Play(Path(path));
 	}
 }
 
@@ -533,6 +833,19 @@ void HomeView::PollPending(UIContext &dc) {
 
 void HomeView::Update() {
 	UI::View::Update();
+	{
+		std::lock_guard<std::mutex> guard(s_dragMutex);
+		const bool over = s_dragOver && !launching_;
+		if (over != dragging_) {
+			// the panel grows to 103 % (160 ms) while a file is over the window
+			const float t = std::clamp(float(time_now_d() - growStart_) / 0.16f, 0.0f, 1.0f);
+			growFrom_ = growFrom_ + (growTo_ - growFrom_) * t;
+			growTo_ = over ? 1.03f : 1.0f;
+			growStart_ = time_now_d();
+			dragging_ = over;
+		}
+		dropTile_ = over ? TileAt(s_dragX, s_dragY) : -1;
+	}
 	if (launching_ && time_now_d() - launchStart_ >= 1.4) {
 		launching_ = false;
 		Log("play title=" + Quote(launchName_) + " id=" + launchId_ + " file=" + Quote(launchPath_.GetFilename()) + " " +
@@ -552,7 +865,16 @@ bool HomeView::Touch(const TouchInput &input) {
 			if (Inside(tiles_[i].rect, input.x, input.y))
 				hoverTile_ = int(i);
 	}
-	if (input.flags & TouchInputFlags::UP) {
+	if ((input.flags & TouchInputFlags::UP) && input.buttons == 2) {
+		// right click: the tile's menu
+		if (!busy_) {
+			const int tile = TileAt(input.x, input.y);
+			if (tile >= 0)
+				TileMenu(tile);
+		}
+		return true;
+	}
+	if ((input.flags & TouchInputFlags::UP) && !busy_) {
 		if (Inside(PanelRect(), input.x, input.y)) {
 			System_BrowseForFile(token_, "Pick a PSP game", BrowseFileType::BOOTABLE,
 			                     [](const std::string &value, int) { RequestPlay(value); });
@@ -569,6 +891,283 @@ bool HomeView::Touch(const TouchInput &input) {
 	}
 	return true;
 }
+
+int HomeView::TileAt(float x, float y) const {
+	if (x < 0)
+		return -1;
+	for (size_t i = 0; i < tiles_.size(); i++)
+		if (Inside(tiles_[i].rect, x, y))
+			return int(i);
+	return -1;
+}
+
+void HomeView::Drop(const std::string &path, float x, float y) {
+	Layout();
+	const int tile = TileAt(x, y);
+	if (path.empty() || launching_ || busy_)
+		return;
+	// a game (also when dropped on a tile) plays; anything else may be a mod
+	if (IsGameFile(path)) {
+		Play(Path(path));
+		return;
+	}
+	const Path p(path);
+	const std::string ext = Lower(p.GetFileExtension());
+	const bool modLike = File::IsDirectory(p) || ext == ".zip" || ext == ".ini" || ext == ".7z" || ext == ".rar";
+	if (!modLike) {
+		Play(p);  // not a game and not a mod: Play says what's wrong
+		return;
+	}
+	if (ext == ".7z" || ext == ".rar") {
+		ShowStatus("Double-click “" + p.GetFilename() + "” to unpack it first, then drop the folder here.", true);
+		return;
+	}
+	if (tile >= 0 && tiles_[size_t(tile)].exists) {
+		InstallMod(path, tiles_[size_t(tile)].game);
+		return;
+	}
+	// on the panel: the mod may name its game itself (zips are looked into once unpacked)
+	InstallMod(path, Recent{});
+}
+
+// Installs on a worker thread (copying a texture pack can take a while); the status line says how it went.
+// `game` empty = find the game the mod names among Played Recently.
+void HomeView::InstallMod(const std::string &path, const Recent &game) {
+	busy_ = true;
+	const std::string file = Path(path).GetFilename();
+	if (!game.path.empty())
+		Log("mod file=" + Quote(file) + " game=" + Quote(game.name));
+	std::vector<Recent> recent;
+	for (const Tile &t : tiles_)
+		if (t.exists)
+			recent.push_back(t.game);
+	const bool anyTiles = !tiles_.empty();
+	const std::string tmp = (HomeDir() / "unpack").ToString();
+	std::thread([path, file, game, recent, anyTiles, tmp] {
+		std::string src = path;
+		bool owned = false;
+		std::string msg;
+		Recent target = game;
+		if (Lower(Path(path).GetFileExtension()) == ".zip") {
+			File::DeleteDirRecursively(Path(tmp));
+			src = Mods::Unpack(path, tmp + "/" + StemOf(path));
+			owned = true;
+			if (src.empty())
+				msg = "!Couldn't unpack “" + file + "”. It may be damaged.";
+		}
+		bool log = !game.path.empty();
+		if (msg.empty() && target.path.empty()) {
+			const std::string id = Mods::GameIdOf(src);
+			for (const Recent &r : recent)
+				if (!id.empty() && Mods::NormalId(r.id) == id)
+					target = r;
+			if (target.path.empty()) {
+				msg = anyTiles ? "!Drop the mod on its game's tile under Played Recently."
+				               : "!To add a mod, play its game once, then drop the mod on the game's tile.";
+				log = false;
+			} else {
+				Log("mod file=" + Quote(file) + " game=" + Quote(target.name));
+				log = true;
+			}
+		}
+		if (msg.empty())
+			msg = Mods::Install(src, StemOf(path), owned, target);
+		if (owned)
+			File::DeleteDirRecursively(Path(tmp));
+		RunOnUI([msg, log] {
+			const bool error = !msg.empty() && msg[0] == '!';
+			const std::string text = error ? msg.substr(1) : msg;
+			if (log)
+				Log("mod result=" + Quote(text));
+			if (!error)
+				g_Config.Save("korys mod");  // the replace-textures / cheats switches PPSSPP needs for it
+			if (s_home) {
+				s_home->busy_ = false;
+				s_home->ShowStatus(text, error);
+			}
+		});
+	}).detach();
+}
+
+void HomeView::Forget(const std::string &path) {
+	std::vector<Recent> list = LoadRecent();
+	list.erase(std::remove_if(list.begin(), list.end(), [&](const Recent &r) { return r.path == path; }), list.end());
+	SaveRecent(list);
+	Refresh();
+}
+
+// Right-click a tile: its mods (switch each off/on), Show Mods in Finder, Remove from Played Recently.
+void HomeView::TileMenu(int index) {
+	if (launching_ || busy_ || index < 0 || index >= (int)tiles_.size())
+		return;
+	const Recent game = tiles_[size_t(index)].game;
+	std::vector<PopupItem> items;
+	const std::vector<Mods::Mod> mods = Mods::List(game);
+	if (mods.empty()) {
+		PopupItem none;
+		none.title = "No mods yet: drop one on this tile";
+		none.enabled = false;
+		items.push_back(none);
+	} else {
+		PopupItem header;
+		header.title = "Mods";
+		header.header = true;
+		items.push_back(header);
+		for (const Mods::Mod &m : mods) {
+			PopupItem it;
+			it.title = m.name;
+			it.checkable = true;
+			it.checked = m.enabled;
+			it.action = [game, m] {
+				const bool on = !m.enabled;
+				const std::string err = Mods::SetEnabled(game, m, on);
+				Log(std::string("mod ") + (on ? "on" : "off") + " name=" + Quote(m.name) + " game=" + Quote(game.name));
+				if (err.empty())
+					g_Config.Save("korys mod");
+				if (s_home)
+					s_home->ShowStatus(err.empty() ? m.name + " is " + (on ? "on" : "off") + " for " + game.name + "." : err,
+					                   !err.empty());
+			};
+			items.push_back(it);
+		}
+	}
+	const std::string folder = Mods::Folder(game);
+	PopupItem show;
+	show.title = "Show Mods in Finder";
+	show.enabled = !folder.empty() && File::IsDirectory(Path(folder));
+	show.action = [folder] { OpenFolder(folder); };
+	items.push_back(show);
+	PopupItem sep;
+	sep.separator = true;
+	items.push_back(sep);
+	PopupItem forget;
+	forget.title = "Remove from Played Recently";
+	forget.action = [path = game.path] {
+		if (s_home)
+			s_home->Forget(path);
+	};
+	items.push_back(forget);
+	PopupMenu(items);
+}
+
+void HomeView::PopupMenu(std::vector<PopupItem> items) {
+	s_lastPopup = items;
+	std::string line = "menu tile";
+	for (const PopupItem &it : items)
+		line += it.separator ? " |" : " [" + std::string(it.checkable ? (it.checked ? "x " : "  ") : "") + it.title +
+		                                  (it.enabled ? "" : " (off)") + "]";
+	Log(line);
+#ifdef __APPLE__
+	ShowNativePopup(items);
+#else
+	// PPSSPP's own popup (the Mac shows its own menu at the mouse, like the Qt apps)
+	using namespace UI;
+	screenManager_->push(new PopupCallbackScreen([items](ViewGroup *parent) {
+		for (const PopupItem &it : items) {
+			if (it.separator) {
+				parent->Add(new Spacer(6.0f));
+			} else if (it.header) {
+				parent->Add(new ItemHeader(it.title));
+			} else {
+				Choice *c = parent->Add(new Choice((it.checkable ? (it.checked ? "✓ " : "    ") : "") + it.title));
+				c->SetEnabled(it.enabled);
+				auto action = it.action;
+				c->OnClick.Add([action](EventParams &) {
+					if (action)
+						RunOnUI(action);
+				});
+			}
+		}
+	}, nullptr));
+#endif
+}
+
+void HomeView::TestStep(const std::string &what, const std::string &arg) {
+	Layout();
+	auto at = [this](int tile, float &x, float &y) {
+		if (tile >= 0 && tile < (int)tiles_.size()) {
+			x = tiles_[size_t(tile)].rect.centerX();
+			y = tiles_[size_t(tile)].rect.centerY();
+		} else {
+			x = PanelRect().centerX();
+			y = PanelRect().centerY();
+		}
+	};
+	float x = -1, y = -1;
+	if (what == "drag") {
+		if (arg == "off") {
+			DragOver(false, -1, -1);
+		} else {
+			at(atoi(arg.c_str()), x, y);
+			DragOver(true, x, y);
+		}
+	} else if (what == "drop") {
+		const size_t bar = arg.rfind('|');
+		const std::string path = bar == std::string::npos ? arg : arg.substr(0, bar);
+		at(bar == std::string::npos ? -1 : atoi(arg.substr(bar + 1).c_str()), x, y);
+		DragOver(false, -1, -1);
+		Drop(path, x, y);
+	} else if (what == "menu") {
+		TileMenu(atoi(arg.c_str()));
+	} else if (what == "pick") {
+		// choose an item of the last popup, the way a click on it does (and close the popup)
+		const size_t i = (size_t)atoi(arg.c_str());
+#ifndef __APPLE__
+		if (UIScreen *top = dynamic_cast<UIScreen *>(screenManager_->topScreen()); top && top->tag() == std::string("ContextMenuCallbackPopup"))
+			top->TriggerFinish(DR_CANCEL);
+#endif
+		if (i < s_lastPopup.size() && s_lastPopup[i].action && s_lastPopup[i].enabled)
+			RunOnUI(s_lastPopup[i].action);
+	}
+}
+
+namespace {
+void RunTestStep(const TestStep &step) {
+	Log("test step=" + step.what + " arg=" + Quote(step.arg));
+	if (step.what == "pad" || step.what == "unpad") {
+		PadEvent(1, step.arg, step.what == "pad");
+	} else if (step.what == "play") {
+		RequestPlay(step.arg);
+	} else if (step.what == "cmd") {
+		static const std::pair<const char *, Cmd> names[] = {
+			{"settings", Cmd::Settings}, {"open", Cmd::OpenGame}, {"pause", Cmd::Pause}, {"restart", Cmd::Restart},
+			{"save_state", Cmd::SaveState}, {"load_state", Cmd::LoadState}, {"home", Cmd::BackToHome},
+			{"controllers", Cmd::ControllerSettings}, {"full_screen", Cmd::FullScreen}};
+		for (const auto &[name, cmd] : names)
+			if (step.arg == name)
+				MenuRun(cmd);
+	} else if (step.what == "state") {
+		Log(std::string("state running=") + (GameRunning() ? "1" : "0") + " paused=" + (GamePaused() ? "1" : "0") +
+		    " players=" + std::to_string(Players().size()));
+	} else if (step.what == "menubar") {
+		for (const Menu &m : MenuBar()) {
+			std::string line = std::string("menubar ") + m.title + ":";
+			for (const MenuItem &it : m.items) {
+				if (it.cmd == Cmd::Separator) {
+					line += " |";
+				} else if (it.cmd == Cmd::Players) {
+					const std::vector<std::string> players = Players();
+					line += players.empty() ? " [No controller: plug one in to play]" : "";
+					for (const std::string &p : players)
+						line += " [" + p + "]";
+				} else {
+					std::string keys;
+					if (it.mods & MOD_CTRL)
+						keys += "Ctrl+";
+					if (it.mods & MOD_ALT)
+						keys += "Alt+";
+					if (it.mods & MOD_CMD)
+						keys += "Cmd+";
+					line += " [" + std::string(it.title) + (it.key[0] ? " " + keys + it.key : "") + "]";
+				}
+			}
+			Log(line);
+		}
+	} else if (s_home) {
+		s_home->TestStep(step.what, step.arg);
+	}
+}
+}  // namespace
 
 // The game's own picture (PSP icons are 144x80: shown whole, centred) in a rounded panel-coloured box.
 void HomeView::DrawTileArt(UIContext &dc, const Bounds &r, float radius, const Path &path, float alpha,
@@ -612,14 +1211,17 @@ void HomeView::Draw(UIContext &dc) {
 	dc.BeginNoTex();
 	db.Rect(bounds_.x, bounds_.y, bounds_.w, bounds_.h, Col(kInk));
 
-	// the drop panel
-	const Bounds panel = PanelRect();
+	// the drop panel (grows to 103 % while a file is dragged over the window)
+	const float grow = growFrom_ + (growTo_ - growFrom_) * std::clamp(float(now - growStart_) / 0.16f, 0.0f, 1.0f);
+	const Bounds base = PanelRect();
+	const Bounds panel(base.centerX() - base.w * grow / 2, base.centerY() - base.h * grow / 2, base.w * grow,
+	                   base.h * grow);
 	Fill(db, RoundRect(panel.x, panel.y, panel.w, panel.h, 28), Col(kPanel));
 	Dashed(db, RoundRect(panel.x + 6, panel.y + 6, panel.w - 12, panel.h - 12, 22, 16), 2,
-	       Col(hoverPanel_ ? kAccent : kDim));
+	       Col(hoverPanel_ || dragging_ ? kAccent : kDim));
 
 	// glyph, title, hint (one centred block)
-	const std::string title = busy_ ? "One moment…" : "Drop a PSP game here";
+	const std::string title = busy_ ? "One moment…" : dragging_ ? "Let go to play" : "Drop a PSP game here";
 	const std::string hint = std::string(kHint) + "  ·  or click to pick one";
 	float tw, th, hw, hh;
 	dc.MeasureText(Font(34, true), 1.0f, 1.0f, title, &tw, &th);
@@ -641,14 +1243,14 @@ void HomeView::Draw(UIContext &dc) {
 	if (statusAlpha_ > 0.001f && !status_.empty()) {
 		const float w = std::min(700.0f, bounds_.w - 48);
 		dc.SetFontStyle(Font(16));
-		dc.DrawTextRect(status_, Bounds(bounds_.x + (bounds_.w - w) / 2, panel.y2() + 16, w, 44),
+		dc.DrawTextRect(status_, Bounds(bounds_.x + (bounds_.w - w) / 2, base.y2() + 16, w, 44),
 		                Col(statusError_ ? kAlert : kAccent, statusAlpha_), ALIGN_HCENTER | ALIGN_TOP | FLAG_WRAP_TEXT);
 	}
 
 	// played recently
 	if (!tiles_.empty()) {
 		dc.SetFontStyle(Font(13, true));
-		dc.DrawTextRect("PLAYED RECENTLY", Bounds(bounds_.x, panel.y2() + 48 + 36, bounds_.w, 18), Col(kDim),
+		dc.DrawTextRect("PLAYED RECENTLY", Bounds(bounds_.x, base.y2() + 48 + 36, bounds_.w, 18), Col(kDim),
 		                ALIGN_HCENTER | ALIGN_TOP);
 		for (size_t i = 0; i < tiles_.size(); i++) {
 			const Tile &t = tiles_[i];
@@ -656,6 +1258,14 @@ void HomeView::Draw(UIContext &dc) {
 			const Bounds r(t.rect.centerX() - 66 * sc, t.rect.centerY() - 66 * sc, 132 * sc, 132 * sc);
 			const float a = t.exists ? 1.0f : 0.35f;
 			DrawTileArt(dc, r, 16, Path(t.game.path), a, 56);
+			if (int(i) == dropTile_) {
+				// a mod is being dragged over this game: 3 px accent outline, 4 px outside the art, radius 19
+				dc.Flush();
+				dc.BeginNoTex();
+				Stroke(*dc.Draw(), RoundRect(r.x - 4, r.y - 4, r.w + 8, r.h + 8, 19, 10), 3, Col(kAccent), true);
+				dc.Flush();
+				dc.Begin();
+			}
 			dc.SetFontStyle(Font(13));
 			dc.DrawTextRect(t.game.name, Bounds(t.rect.x, t.rect.y2() + 8, 132, 18), Col(kText, a),
 			                ALIGN_HCENTER | ALIGN_TOP | FLAG_ELLIPSIZE_TEXT);

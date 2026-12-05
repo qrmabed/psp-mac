@@ -911,7 +911,8 @@ void NotifyPadConnected(InputDeviceID deviceId, std::string_view name) {
 
 		// Don't notify within the first 5 seconds, to avoid notification spam on startup.
 		// Also for some reason we get some strange things on Android... "Virtual"?
-		if (time_now_d() >= 5.0 && name != "Virtual") {
+		// korys kool konsoles: no toast; the home screen's status line says it (UI/KorysHome.cpp, PadEvent)
+		if (false && time_now_d() >= 5.0 && name != "Virtual") {
 			auto co = GetI18NCategory(I18NCat::CONTROLS);
 			g_OSD.Show(OSDType::MESSAGE_SUCCESS, ApplySafeSubstitutions("%1: %2", co->T("Game controller connected"), name), "", "I_CONTROLLER", 2.0f, "controller_connected");
 		}
@@ -925,8 +926,7 @@ void NotifyPadDisconnected(InputDeviceID deviceId) {
 		std::lock_guard<std::recursive_mutex> guard(g_controllerMapLock);
 		auto iter = g_padNames.find(deviceId);
 		if (iter != g_padNames.end()) {
-			auto co = GetI18NCategory(I18NCat::CONTROLS);
-			g_OSD.Show(OSDType::MESSAGE_WARNING, ApplySafeSubstitutions("%1: %2", co->T("Game controller disconnected"), iter->second), "", "I_CONTROLLER", 2.0f, "controller_connected");
+			// korys kool konsoles: no toast; the home screen's status line says it (UI/KorysHome.cpp, PadEvent)
 			g_seenPads.erase(iter->second);
 		}
 		g_padNames.erase(deviceId);

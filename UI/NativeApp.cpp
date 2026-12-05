@@ -1045,6 +1045,7 @@ void NativeFrame(GraphicsContext *graphicsContext) {
 		debugFlags |= Draw::DebugFlags::PROFILE_SCOPES;
 	g_draw->BeginFrame(debugFlags);
 
+	Korys::UITick();  // korys kool konsoles: menu bar / drop / controller / mod work, every frame
 	g_screenManager->update();
 
 	// Do this after g_screenManager.update() so we can receive setting changes before rendering.

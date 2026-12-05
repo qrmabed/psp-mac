@@ -10,6 +10,7 @@
 #include "Core/Config.h"
 #include "Core/KeyMap.h"
 #include "SDL/SDLJoystick.h"
+#include "UI/KorysBridge.h"
 
 using namespace std;
 
@@ -83,11 +84,33 @@ void SDLJoystick::setUpController(int deviceIndex) {
 	SDL_GameController *controller = SDL_GameControllerOpen(deviceIndex);
 	if (controller) {
 		if (SDL_GameControllerGetAttached(controller)) {
+			const int instance = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(controller));
+			if (controllerDeviceMap.count(instance)) {
+				// korys: already set up (SDL also reports the pads that were there at start)
+				SDL_GameControllerClose(controller);
+				return;
+			}
+			// korys: the lowest free player slot
+			int slot = 0;
+			for (bool taken = true; taken; ) {
+				taken = false;
+				for (const auto &[inst, s] : controllerDeviceMap)
+					if (s == slot) {
+						taken = true;
+						slot++;
+						break;
+					}
+			}
+			const char *sdlName = SDL_GameControllerName(controller);
+			const std::string name = sdlName && *sdlName ? sdlName : "Controller";
 			controllers.push_back(controller);
-			controllerDeviceMap[SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(controller))] = deviceIndex;
-			INFO_LOG(Log::System, "found control pad: %s, loading mapping", SDL_GameControllerName(controller));
-			// NOTE: The case to InputDeviceID here is wrong, we should do some kind of lookup.
-			KeyMap::NotifyPadConnected((InputDeviceID)deviceIndex, std::string(pszGUID) + ": " + SDL_GameControllerName(controller));
+			controllerDeviceMap[instance] = slot;
+			controllerNames_[instance] = name;
+			controllerGuids_[instance] = std::string(pszGUID) + ": " + name;
+			INFO_LOG(Log::System, "found control pad: %s, loading mapping", name.c_str());
+			KeyMap::NotifyPadConnected(DEVICE_ID_PAD_0 + slot, controllerGuids_[instance]);
+			if (slot == 0)
+				Korys::PadEvent(1, name, true);  // the home screen's status line and the play log
 			const char *mapping = SDL_GameControllerMapping(controller);
 			if (!mapping) {
 				WARN_LOG(Log::System, "Could not find mapping in SDL2 controller database");
@@ -132,10 +155,12 @@ InputKeyCode SDLJoystick::getKeycodeForButton(SDL_GameControllerButton button) {
 		return NKCODE_BUTTON_4;
 	case SDL_CONTROLLER_BUTTON_Y:
 		return NKCODE_BUTTON_1;
+	// korys: the shoulders are the PSP's L and R. PPSSPP's standard pad layout (KeyMapDefaults: defaultPadMap) has
+	// L = BUTTON_7 and R = BUTTON_8, which SDL pads never sent, so L and R did nothing until mapped by hand.
 	case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
-		return NKCODE_BUTTON_5;
+		return NKCODE_BUTTON_8;
 	case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
-		return NKCODE_BUTTON_6;
+		return NKCODE_BUTTON_7;
 	case SDL_CONTROLLER_BUTTON_START:
 		return NKCODE_BUTTON_10;
 	case SDL_CONTROLLER_BUTTON_BACK:
@@ -201,8 +226,18 @@ void SDLJoystick::ProcessInput(const SDL_Event &event){
 	case SDL_CONTROLLERAXISMOTION:
 	{
 		InputDeviceID deviceId = DEVICE_ID_PAD_0 + getDeviceIndex(event.caxis.which);
-		// TODO: Can we really cast axis IDs like that? Do they match?
-		InputAxis axisId = (InputAxis)event.caxis.axis;
+		// korys: SDL's axes as PPSSPP's own (a plain cast made the triggers "touch" axes and the right stick
+		// "pressure"/"size", so the standard layout's trigger mappings never fired)
+		InputAxis axisId;
+		switch (event.caxis.axis) {
+		case SDL_CONTROLLER_AXIS_LEFTX: axisId = JOYSTICK_AXIS_X; break;
+		case SDL_CONTROLLER_AXIS_LEFTY: axisId = JOYSTICK_AXIS_Y; break;
+		case SDL_CONTROLLER_AXIS_RIGHTX: axisId = JOYSTICK_AXIS_Z; break;
+		case SDL_CONTROLLER_AXIS_RIGHTY: axisId = JOYSTICK_AXIS_RZ; break;
+		case SDL_CONTROLLER_AXIS_TRIGGERLEFT: axisId = JOYSTICK_AXIS_LTRIGGER; break;
+		case SDL_CONTROLLER_AXIS_TRIGGERRIGHT: axisId = JOYSTICK_AXIS_RTRIGGER; break;
+		default: axisId = (InputAxis)event.caxis.axis; break;
+		}
 		float value = event.caxis.value * (1.f / 32767.f);
 		if (value > 1.0f) value = 1.0f;
 		if (value < -1.0f) value = -1.0f;
@@ -223,13 +258,7 @@ void SDLJoystick::ProcessInput(const SDL_Event &event){
 	}
 	case SDL_CONTROLLERDEVICEREMOVED:
 		// for removal events, "which" is the instance ID for SDL_CONTROLLERDEVICEREMOVED
-		for (auto it = controllers.begin(); it != controllers.end(); ++it) {
-			if (SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(*it)) == event.cdevice.which) {
-				SDL_GameControllerClose(*it);
-				controllers.erase(it);
-				break;
-			}
-		}
+		removeController(event.cdevice.which);
 		break;
 	case SDL_CONTROLLERDEVICEADDED:
 		// for add events, "which" is the device index!
@@ -240,6 +269,41 @@ void SDLJoystick::ProcessInput(const SDL_Event &event){
 		}
 		break;
 	}
+}
+
+// korys kool konsoles: a controller went. If it was Player 1's, the next connected one takes over Player 1.
+void SDLJoystick::removeController(int instanceId) {
+	for (auto it = controllers.begin(); it != controllers.end(); ++it) {
+		if (SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(*it)) == instanceId) {
+			SDL_GameControllerClose(*it);
+			controllers.erase(it);
+			break;
+		}
+	}
+	auto found = controllerDeviceMap.find(instanceId);
+	if (found == controllerDeviceMap.end())
+		return;
+	const int slot = found->second;
+	const std::string name = controllerNames_[instanceId];
+	controllerDeviceMap.erase(found);
+	controllerNames_.erase(instanceId);
+	controllerGuids_.erase(instanceId);
+	KeyMap::NotifyPadDisconnected(DEVICE_ID_PAD_0 + slot);
+	if (slot != 0)
+		return;
+	Korys::PadEvent(1, name, false);
+	int next = -1, nextSlot = 0;
+	for (const auto &[inst, s] : controllerDeviceMap)
+		if (next < 0 || s < nextSlot) {
+			next = inst;
+			nextSlot = s;
+		}
+	if (next < 0)
+		return;
+	KeyMap::NotifyPadDisconnected(DEVICE_ID_PAD_0 + nextSlot);
+	controllerDeviceMap[next] = 0;
+	KeyMap::NotifyPadConnected(DEVICE_ID_PAD_0, controllerGuids_[next]);
+	Korys::PadEvent(1, controllerNames_[next], true);
 }
 
 int SDLJoystick::getDeviceIndex(int instanceId) {

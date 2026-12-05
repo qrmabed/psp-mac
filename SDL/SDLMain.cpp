@@ -68,6 +68,7 @@ SDLJoystick *joystick = NULL;
 #include "Core/ConfigValues.h"
 #include "SDLGLGraphicsContext.h"
 #include "SDLVulkanGraphicsContext.h"
+#include "UI/KorysBridge.h"
 
 #if PPSSPP_PLATFORM(MAC)
 #include "SDL2/SDL_vulkan.h"
@@ -929,6 +930,63 @@ void UpdateCursor() {
 	SDL_SetCursor(g_builtinCursors[(int)curCursor]);
 }
 
+// korys kool konsoles: window points -> the interface's units (the Mac's drag hooks use it too)
+float KorysPointsToUI() {
+	return g_DesktopDPI * g_display.dpi_scale_x;
+}
+static bool g_korysDropTaken = false;
+
+// korys kool konsoles: KONSOLE_TEST_VPADS=1 (the hidden test screen only, never the Mac) plugs SDL's virtual controllers
+// in and out and presses their buttons, to run the real hot-plug and button path with no controller attached.
+static void KorysTestVirtualPads() {
+#if !PPSSPP_PLATFORM(MAC) && SDL_VERSION_ATLEAST(2, 24, 0)
+	struct Step { double t; char op; const char *pad; int button; };
+	static const Step steps[] = {
+		{3, '+', "Test Pad A", 0}, {10, 'd', "Test Pad A", SDL_CONTROLLER_BUTTON_A}, {11, 'u', "Test Pad A", SDL_CONTROLLER_BUTTON_A},
+		{12, 'd', "Test Pad A", SDL_CONTROLLER_BUTTON_LEFTSHOULDER}, {13, 'u', "Test Pad A", SDL_CONTROLLER_BUTTON_LEFTSHOULDER},
+		{14, 'd', "Test Pad A", SDL_CONTROLLER_BUTTON_Y}, {15, 'u', "Test Pad A", SDL_CONTROLLER_BUTTON_Y},
+		{16, '+', "Test Pad B", 0}, {17, '-', "Test Pad A", 0},
+		{18, 'd', "Test Pad B", SDL_CONTROLLER_BUTTON_B}, {19, 'u', "Test Pad B", SDL_CONTROLLER_BUTTON_B},
+		{20, '+', "Test Pad A", 0}, {21, '-', "Test Pad B", 0},
+	};
+	static int next = -1;
+	static double start = 0;
+	static std::map<std::string, SDL_Joystick *> open;
+	if (next < 0) {
+		const char *e = getenv("KONSOLE_TEST_VPADS");
+		next = (e && *e) ? 0 : (int)ARRAY_SIZE(steps);
+		start = time_now_d();
+	}
+	while (next < (int)ARRAY_SIZE(steps) && time_now_d() - start >= steps[next].t) {
+		const Step &st = steps[next++];
+		const std::string name = st.pad;
+		if (st.op == '+') {
+			SDL_VirtualJoystickDesc desc{};
+			desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
+			desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
+			desc.naxes = SDL_CONTROLLER_AXIS_MAX;
+			desc.nbuttons = SDL_CONTROLLER_BUTTON_MAX;
+			desc.name = st.pad;
+			desc.vendor_id = 0x1209;  // a different product per test pad, so SDL keeps them apart
+			desc.product_id = (Uint16)(0x4b00 + (unsigned char)st.pad[strlen(st.pad) - 1]);
+			const int index = SDL_JoystickAttachVirtualEx(&desc);
+			open[name] = index >= 0 ? SDL_JoystickOpen(index) : nullptr;
+		} else if (st.op == '-') {
+			for (int i = 0; i < SDL_NumJoysticks(); i++)
+				if (SDL_JoystickIsVirtual(i) && name == SDL_JoystickNameForIndex(i)) {
+					if (open[name])
+						SDL_JoystickClose(open[name]);
+					open.erase(name);
+					SDL_JoystickDetachVirtual(i);
+					break;
+				}
+		} else if (open[name]) {
+			SDL_JoystickSetVirtualButton(open[name], st.button, st.op == 'd' ? 1 : 0);
+		}
+	}
+#endif
+}
+
 static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputStateTracker *inputTracker) {
 	// We have to juggle around 3 kinds of "DPI spaces" if a logical DPI is
 	// provided (through --dpi, it is equal to system DPI if unspecified):
@@ -943,12 +1001,27 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 		g_QuitRequested = 1;
 		break;
 
+	case SDL_DROPBEGIN:
+		g_korysDropTaken = false;
+		break;
+
 	case SDL_DROPFILE:
-		// korys kool konsoles: a game dropped on the window (the home screen or a running game takes it)
+		// korys kool konsoles: a file dropped on the window: games play, mods go to the game they were dropped on
+		// (the first file of a drop; the Mac's drag hooks in CocoaBarItems.mm know the spot best, else the mouse)
 		if (event.drop.file) {
-			System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, event.drop.file);
+			if (!g_korysDropTaken) {
+				g_korysDropTaken = true;
+				int gx = 0, gy = 0, wx = 0, wy = 0;
+				SDL_GetGlobalMouseState(&gx, &gy);
+				SDL_GetWindowPosition(window, &wx, &wy);
+				Korys::Dropped(event.drop.file, (gx - wx) * KorysPointsToUI(), (gy - wy) * KorysPointsToUI());
+			}
 			SDL_free(event.drop.file);
 		}
+		break;
+
+	case SDL_DROPCOMPLETE:
+		g_korysDropTaken = false;
 		break;
 
 #if !defined(MOBILE_DEVICE)
@@ -1456,6 +1529,7 @@ int main(int argc, char *argv[]) {
 #endif
 	putenv((char*)"SDL_VIDEO_CENTERED=1");
 	SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
+	SDL_SetHint(SDL_HINT_MAC_CTRL_CLICK_EMULATE_RIGHT_CLICK, "1");  // korys: Control-click = right click (tile menu)
 
 #ifdef SDL_HINT_TOUCH_MOUSE_EVENTS
 	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
@@ -1845,6 +1919,7 @@ int main(int argc, char *argv[]) {
 
 			UpdateTextFocus();
 			UpdateSDLCursor();
+			KorysTestVirtualPads();
 
 			inputTracker.MouseCaptureControl();
 
@@ -1872,6 +1947,7 @@ int main(int argc, char *argv[]) {
 
 		UpdateTextFocus();
 		UpdateSDLCursor();
+		KorysTestVirtualPads();
 
 		inputTracker.MouseCaptureControl();
 

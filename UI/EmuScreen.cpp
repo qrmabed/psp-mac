@@ -168,6 +168,7 @@ EmuScreen::EmuScreen(const Path &filename)
 	: gamePath_(filename) {
 	saveStateSlot_ = SaveState::GetCurrentSlot();
 	g_controlMapper.AddListener(this);
+	Korys::SetGameRunning(true);  // the menu bar's Game menu works now
 
 	_dbg_assert_(coreState == CORE_POWERDOWN);
 
@@ -396,7 +397,7 @@ void EmuScreen::bootComplete() {
 	}
 
 #ifndef MOBILE_DEVICE
-	if (g_Config.bFirstRun) {
+	if (false && g_Config.bFirstRun) {  // korys: no tips over the game; the Mac menu bar's Game menu has it all
 		g_OSD.Show(OSDType::MESSAGE_INFO, sc->T("PressESC", "Press ESC to open the pause menu"));
 	}
 #endif
@@ -451,6 +452,7 @@ void EmuScreen::bootComplete() {
 
 EmuScreen::~EmuScreen() {
 	Korys::PerfStop();  // the play log's "stop" line
+	Korys::SetGameRunning(false);
 	g_controlMapper.RemoveListener(this);
 
 	if (imguiInited_) {
@@ -594,6 +596,11 @@ void EmuScreen::sendMessage(UIMessage message, const char *value) {
 		}
 	} else if (message == UIMessage::REQUEST_GAME_BOOT) {
 		INFO_LOG(Log::Loader, "EmuScreen received REQUEST_GAME_BOOT: %s", value);
+		if (Path(value).GetFileExtension() != ".ppst") {
+			// korys: another game opened mid-game: this one stops and Home plays the new one (logged, remembered)
+			Korys::RequestPlay(value);
+			return;
+		}
 
 		if (bootPending_) {
 			ERROR_LOG(Log::Loader, "Can't boot a new game during a pending boot");
@@ -1439,6 +1446,34 @@ ViewLayoutMode EmuScreen::LayoutMode() const {
 void EmuScreen::update() {
 	using namespace UI;
 	Korys::PerfTick();  // the play log's perf lines (samples once a second)
+	const Korys::GameRequest korysRequest = Korys::TakeGameRequest();
+	switch (korysRequest) {
+	case Korys::GameRequest::Pause:
+		// Game > Pause / Resume in the Mac menu bar: PPSSPP's pause without its menu (with a menu over the game,
+		// Korys::UITick closes that menu instead)
+		if (!bootPending_) {
+			if (coreState == CORE_STEPPING_CPU)
+				Core_Resume();
+			else
+				Core_Break(BreakReason::UIPause);
+		}
+		break;
+	case Korys::GameRequest::SaveState:
+	case Korys::GameRequest::LoadState:
+	{
+		// Game > Save State / Load State: PPSSPP's own state slot (as its F2 / F4 keys do)
+		const bool save = korysRequest == Korys::GameRequest::SaveState;
+		if (!bootPending_ && !Achievements::WarnUserIfHardcoreModeActive(save) && !NetworkWarnUserIfOnlineAndCantSavestate()) {
+			if (save)
+				SaveState::SaveSlot(SaveState::GetGamePrefix(g_paramSFO), g_Config.iCurrentStateSlot, &AfterSaveStateAction);
+			else
+				SaveState::LoadSlot(SaveState::GetGamePrefix(g_paramSFO), g_Config.iCurrentStateSlot, &AfterSaveStateAction);
+		}
+		break;
+	}
+	default:
+		break;
+	}
 
 	// This is where views are recreated.
 	UIScreen::update();
