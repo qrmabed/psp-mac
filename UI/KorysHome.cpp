@@ -25,6 +25,7 @@
 #include "Common/Render/DrawBuffer.h"
 #include "Common/Render/Text/Font.h"
 #include "Common/System/Display.h"
+#include "Common/System/Request.h"
 #include "Common/System/System.h"
 #include "Common/TimeUtil.h"
 #include "Common/UI/Context.h"
@@ -285,6 +286,10 @@ HomeView *s_home = nullptr;
 // PPSSPP rebuilds its views (start-up, resizes), which would lose it.
 std::string s_testPath;
 double s_testAt = 0;
+// The launcher's entrance: jungleLauncher starts the app with KONSOLE_PLAY=<file>. That game opens at once, and when
+// it is put away the app closes, so the launcher has the screen again.
+bool s_fromLauncher = false;
+bool s_backToLauncher = false;
 
 // work handed to the interface thread (menus and drops come on the Mac's main thread, controllers from SDL)
 std::mutex s_uiMutex;
@@ -411,6 +416,8 @@ void PerfStop() {
 	char buf[64];
 	snprintf(buf, sizeof(buf), " played_s=%d", int(time_now_d() - s_perf.start + 0.5));
 	Log("stop title=" + Quote(s_perf.title) + buf);
+	if (s_fromLauncher)
+		s_backToLauncher = true;  // Home closes the app as soon as it is back on screen
 }
 
 void RequestPlay(const std::string &path) {
@@ -674,7 +681,13 @@ HomeView::HomeView(ScreenManager *screenManager, RequesterToken token)
 	s_home = this;
 	Refresh();
 	static bool tested = false;
-	if (const char *test = getenv("KONSOLE_TEST_PLAY"); test && *test && !tested) {
+	if (const char *now = getenv("KONSOLE_PLAY"); now && *now && !tested) {
+		tested = true;
+		s_fromLauncher = true;
+		Log("from launcher");
+		s_testPath = now;
+		s_testAt = time_now_d() + 0.3;
+	} else if (const char *test = getenv("KONSOLE_TEST_PLAY"); test && *test && !tested) {
 		tested = true;
 		s_testPath = test;
 		s_testAt = time_now_d() + 6.0;
@@ -763,6 +776,12 @@ void HomeView::Remember(const Path &path, const std::string &name, const std::st
 
 // The game's own details come from PPSSPP's game info cache (read in the background).
 void HomeView::PollPending(UIContext &dc) {
+	if (s_backToLauncher) {
+		s_backToLauncher = false;
+		Log("back to launcher");
+		System_ExitApp();
+		return;
+	}
 	if (!s_testPath.empty() && time_now_d() >= s_testAt) {
 		const std::string test = s_testPath;
 		s_testPath.clear();
