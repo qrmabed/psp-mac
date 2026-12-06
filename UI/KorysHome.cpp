@@ -290,6 +290,9 @@ double s_testAt = 0;
 // it is put away the app closes, so the launcher has the screen again.
 bool s_fromLauncher = false;
 bool s_backToLauncher = false;
+// True while the home screen stays plain dark for the launcher: the launcher's customer sees the launch picture and
+// the game, never this app's own home. A message about a game that will not open brings the home back.
+bool s_bare = false;
 
 // work handed to the interface thread (menus and drops come on the Mac's main thread, controllers from SDL)
 std::mutex s_uiMutex;
@@ -684,6 +687,7 @@ HomeView::HomeView(ScreenManager *screenManager, RequesterToken token)
 	if (const char *now = getenv("KONSOLE_PLAY"); now && *now && !tested) {
 		tested = true;
 		s_fromLauncher = true;
+		s_bare = true;
 		Log("from launcher");
 		s_testPath = now;
 		s_testAt = time_now_d() + 0.3;
@@ -742,6 +746,8 @@ void HomeView::Layout() {
 void HomeView::ShowStatus(const std::string &text, bool error, bool fade) {
 	status_ = text;
 	statusError_ = error;
+	if (error && !text.empty())
+		s_bare = false;  // the game will not open: show the home, so the message has its place and a way on
 	statusSince_ = time_now_d();
 	statusUntil_ = fade ? statusSince_ + 6.0 : 1e18;
 }
@@ -1229,6 +1235,16 @@ void HomeView::Draw(UIContext &dc) {
 	dc.Flush();
 	dc.BeginNoTex();
 	db.Rect(bounds_.x, bounds_.y, bounds_.w, bounds_.h, Col(kInk));
+	if (!s_bare)
+		DrawHome(dc, now);
+	DrawLaunch(dc, now);
+	dc.Flush();
+	dc.Begin();
+}
+
+// The drop panel, the message, the games played recently. Comes in and leaves with untextured drawing begun.
+void HomeView::DrawHome(UIContext &dc, double now) {
+	DrawBuffer &db = *dc.Draw();
 
 	// the drop panel (grows to 103 % while a file is dragged over the window)
 	const float grow = growFrom_ + (growTo_ - growFrom_) * std::clamp(float(now - growStart_) / 0.16f, 0.0f, 1.0f);
@@ -1290,6 +1306,12 @@ void HomeView::Draw(UIContext &dc) {
 			                ALIGN_HCENTER | ALIGN_TOP | FLAG_ELLIPSIZE_TEXT);
 		}
 	}
+	dc.Flush();
+	dc.BeginNoTex();
+}
+
+void HomeView::DrawLaunch(UIContext &dc, double now) {
+	DrawBuffer &db = *dc.Draw();
 
 	// the launch layer: fade 300 ms, the art pops 0.6 -> 1 in 450 ms (out-back), the game starts at 1.4 s
 	if (launching_) {
@@ -1319,8 +1341,6 @@ void HomeView::Draw(UIContext &dc) {
 		dc.DrawTextRect(launchName_, Bounds(cx - w / 2, bounds_.y + (bounds_.h - blockH) / 2 + 300 + 26, w, nh * 2),
 		                Col(kText, la), ALIGN_HCENTER | ALIGN_TOP | FLAG_WRAP_TEXT);
 	}
-	dc.Flush();
-	dc.Begin();
 }
 
 }  // namespace Korys

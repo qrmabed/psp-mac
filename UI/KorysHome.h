@@ -68,6 +68,8 @@ private:
 	void Refresh();
 	void Remember(const Path &path, const std::string &name, const std::string &id);
 	void PollPending(UIContext &dc);
+	void DrawHome(UIContext &dc, double now);
+	void DrawLaunch(UIContext &dc, double now);
 	void DrawTileArt(UIContext &dc, const Bounds &r, float radius, const Path &path, float alpha, float glyphSize);
 	int TileAt(float x, float y) const;
 	void InstallMod(const std::string &path, const Recent &game);
