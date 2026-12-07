@@ -821,8 +821,17 @@ static float parseFloat(const char *str) {
 	}
 }
 
+// korys: opened by jungleLauncher (KONSOLE_PLAY) the window has no frame and covers the whole screen from the start,
+// on the same desktop as the launcher's own black window. The Mac's "full screen" (which slides over to another
+// desktop) is never used then.
+static bool g_korysCover = false;
+
 void UpdateWindowState(SDL_Window *window) {
 	SDL_SetWindowTitle(window, g_windowState.title.c_str());
+	if (g_windowState.applyFullScreenNextFrame && g_korysCover) {
+		g_windowState.applyFullScreenNextFrame = false;
+		g_Config.bFullScreen = false;
+	}
 	if (g_windowState.applyFullScreenNextFrame) {
 		g_windowState.applyFullScreenNextFrame = false;
 
@@ -1765,6 +1774,24 @@ int main(int argc, char *argv[]) {
 			w = g_Config.iWindowWidth;
 		if (g_Config.iWindowHeight > 0 && set_yres <= 0)
 			h = g_Config.iWindowHeight;
+	}
+
+	if (const char *korysPlay = getenv("KONSOLE_PLAY"); korysPlay && *korysPlay) {
+		SDL_Rect all;
+		if (SDL_GetDisplayBounds(0, &all) == 0 && all.w > 0 && all.h > 0) {
+			g_korysCover = true;
+			mode = (mode & ~(SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN_DESKTOP)) | SDL_WINDOW_BORDERLESS;
+			x = all.x;
+			y = all.y;
+			w = all.w;
+			h = all.h;
+			g_display.pixel_xres = w;
+			g_display.pixel_yres = h;
+			fprintf(stderr, "[psp] cover screen=%dx%d\n", w, h);
+#if PPSSPP_PLATFORM(MAC)
+			OSXHideBars();
+#endif
+		}
 	}
 
 	GraphicsContext *graphicsContext = nullptr;

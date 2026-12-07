@@ -304,6 +304,11 @@ void OpenFolderMac(const std::string &path) {
 
 extern "C" {
 
+void OSXHideBars() {
+	[NSApplication.sharedApplication setPresentationOptions:NSApplicationPresentationAutoHideDock |
+	                                                        NSApplicationPresentationAutoHideMenuBar];
+}
+
 void initializeOSXExtras() {
 	[NSApplication.sharedApplication setDelegate:[PSPNSApplicationDelegate sharedAppDelegate]];
 	[[KorysMenus shared] install];

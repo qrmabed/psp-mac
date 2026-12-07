@@ -290,6 +290,7 @@ double s_testAt = 0;
 // it is put away the app closes, so the launcher has the screen again.
 bool s_fromLauncher = false;
 bool s_backToLauncher = false;
+double s_backAt = 0.0;  // when a game would not open: the time to give the screen back anyway
 // True while the home screen stays plain dark for the launcher: the launcher's customer sees the launch picture and
 // the game, never this app's own home. A message about a game that will not open brings the home back.
 bool s_bare = false;
@@ -746,8 +747,11 @@ void HomeView::Layout() {
 void HomeView::ShowStatus(const std::string &text, bool error, bool fade) {
 	status_ = text;
 	statusError_ = error;
-	if (error && !text.empty())
+	if (error && !text.empty()) {
 		s_bare = false;  // the game will not open: show the home, so the message has its place and a way on
+		if (s_fromLauncher)
+			s_backAt = time_now_d() + 6.0;  // long enough to read it: then the launcher gets the screen back
+	}
 	statusSince_ = time_now_d();
 	statusUntil_ = fade ? statusSince_ + 6.0 : 1e18;
 }
@@ -782,8 +786,11 @@ void HomeView::Remember(const Path &path, const std::string &name, const std::st
 
 // The game's own details come from PPSSPP's game info cache (read in the background).
 void HomeView::PollPending(UIContext &dc) {
+	if (s_backAt > 0.0 && time_now_d() >= s_backAt && !s_perf.running)
+		s_backToLauncher = true;
 	if (s_backToLauncher) {
 		s_backToLauncher = false;
+		s_backAt = 0.0;
 		Log("back to launcher");
 		System_ExitApp();
 		return;
@@ -1234,10 +1241,12 @@ void HomeView::Draw(UIContext &dc) {
 
 	dc.Flush();
 	dc.BeginNoTex();
-	db.Rect(bounds_.x, bounds_.y, bounds_.w, bounds_.h, Col(kInk));
-	if (!s_bare)
+	// from the launcher: the black it left on the screen, and no second picture of the game it has just served
+	db.Rect(bounds_.x, bounds_.y, bounds_.w, bounds_.h, Col(s_bare ? 0x030404 : kInk));
+	if (!s_bare) {
 		DrawHome(dc, now);
-	DrawLaunch(dc, now);
+		DrawLaunch(dc, now);
+	}
 	dc.Flush();
 	dc.Begin();
 }
