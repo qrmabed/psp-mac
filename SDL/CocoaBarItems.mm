@@ -309,6 +309,16 @@ void OSXHideBars() {
 	                                                        NSApplicationPresentationAutoHideMenuBar];
 }
 
+int OSXTopStrip() {
+	NSScreen *screen = NSScreen.screens.firstObject;
+	if (screen && [screen respondsToSelector:@selector(safeAreaInsets)]) {
+		CGFloat top = screen.safeAreaInsets.top;
+		if (top > 0.5 && top < 100)
+			return (int)(top + 0.5);
+	}
+	return 0;
+}
+
 void initializeOSXExtras() {
 	[NSApplication.sharedApplication setDelegate:[PSPNSApplicationDelegate sharedAppDelegate]];
 	[[KorysMenus shared] install];

@@ -15,6 +15,8 @@ void initializeOSXExtras();
 /* korys: the Dock and the menu bar stay away until the mouse goes to the edge of the screen (for the window that
  * covers the screen when jungleLauncher opened the app) */
 void OSXHideBars();
+/* korys: the strip at the top of a MacBook's screen that the camera notch cuts into, in points (0 without one) */
+int OSXTopStrip();
 
 /* Yes it is awkward to put this here but I don't feel like making an entire file for 2 functions */
 /* Prefixing with `OSX` to avoid any possible header collisions in the future */

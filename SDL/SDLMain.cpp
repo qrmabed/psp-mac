@@ -1781,13 +1781,21 @@ int main(int argc, char *argv[]) {
 		if (SDL_GetDisplayBounds(0, &all) == 0 && all.w > 0 && all.h > 0) {
 			g_korysCover = true;
 			mode = (mode & ~(SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN_DESKTOP)) | SDL_WINDOW_BORDERLESS;
+			// a game's picture must not go under a MacBook's camera notch: the window starts below that strip,
+			// where the launcher's own black window shows (KONSOLE_TEST_STRIP stands in for it in tests)
+			int strip = 0;
+#if PPSSPP_PLATFORM(MAC)
+			strip = OSXTopStrip();
+#endif
+			if (const char *testStrip = getenv("KONSOLE_TEST_STRIP"); testStrip && atoi(testStrip) > 0 && atoi(testStrip) < 200)
+				strip = atoi(testStrip);
 			x = all.x;
-			y = all.y;
+			y = all.y + strip;
 			w = all.w;
-			h = all.h;
+			h = all.h - strip;
 			g_display.pixel_xres = w;
 			g_display.pixel_yres = h;
-			fprintf(stderr, "[psp] cover screen=%dx%d\n", w, h);
+			fprintf(stderr, "[psp] cover screen=%dx%d top=%d\n", w, h, y);
 #if PPSSPP_PLATFORM(MAC)
 			OSXHideBars();
 #endif
