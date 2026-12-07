@@ -1955,6 +1955,11 @@ int main(int argc, char *argv[]) {
 			UpdateTextFocus();
 			UpdateSDLCursor();
 			KorysTestVirtualPads();
+#if PPSSPP_PLATFORM(MAC)
+			Korys::LeaveTick(OSXComboHeld());
+#else
+			Korys::LeaveTick(false);
+#endif
 
 			inputTracker.MouseCaptureControl();
 
@@ -1983,6 +1988,11 @@ int main(int argc, char *argv[]) {
 		UpdateTextFocus();
 		UpdateSDLCursor();
 		KorysTestVirtualPads();
+#if PPSSPP_PLATFORM(MAC)
+		Korys::LeaveTick(OSXComboHeld());
+#else
+		Korys::LeaveTick(false);
+#endif
 
 		inputTracker.MouseCaptureControl();
 

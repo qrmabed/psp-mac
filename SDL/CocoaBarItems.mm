@@ -13,6 +13,8 @@
 
 #import <Cocoa/Cocoa.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
+#include <objc/message.h>
 
 #include <functional>
 #include <string>
@@ -307,6 +309,46 @@ extern "C" {
 void OSXHideBars() {
 	[NSApplication.sharedApplication setPresentationOptions:NSApplicationPresentationAutoHideDock |
 	                                                        NSApplicationPresentationAutoHideMenuBar];
+}
+
+
+// ---- leaving a game with the controller
+// The two small middle buttons held together (View + Menu on an Xbox pad, Create + Options on a PlayStation one,
+// - and + on a Switch one) for a second put the game away, like "Back to Home" in the Game menu. Read straight from
+// the Mac's own controller list, by name, so nothing has to be linked and the emulator's own controller code is
+// left alone.
+}  // extern "C"
+
+static BOOL KorysComboHeld(void) {
+	static Class gc;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		dlopen("/System/Library/Frameworks/GameController.framework/GameController", RTLD_LAZY);
+		gc = NSClassFromString(@"GCController");
+	});
+	if (!gc)
+		return NO;
+	@try {
+		NSArray *pads = ((id (*)(id, SEL))objc_msgSend)((id)gc, sel_registerName("controllers"));
+		for (id pad in pads) {
+			id ext = [pad valueForKey:@"extendedGamepad"];
+			if (!ext || ext == [NSNull null])
+				continue;
+			id menu = [ext valueForKey:@"buttonMenu"];
+			id options = [ext valueForKey:@"buttonOptions"];
+			if (menu && options && menu != [NSNull null] && options != [NSNull null] &&
+			    [[menu valueForKey:@"pressed"] boolValue] && [[options valueForKey:@"pressed"] boolValue])
+				return YES;
+		}
+	} @catch (NSException *e) {
+	}
+	return NO;
+}
+
+extern "C" {
+
+bool OSXComboHeld() {
+	return KorysComboHeld();
 }
 
 int OSXTopStrip() {

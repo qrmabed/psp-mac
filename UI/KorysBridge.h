@@ -47,6 +47,9 @@ struct Menu {
 std::vector<Menu> MenuBar();
 void MenuRun(Cmd cmd);
 bool GameRunning();   // the Game menu works only then
+// Once a frame from the main loop, with whether a controller's two small middle buttons are both held: a second of
+// that puts the game away, like "Back to Home". KONSOLE_TEST_COMBO=<from>:<for> (seconds) holds them in tests.
+void LeaveTick(bool held);
 bool GamePaused();    // "Pause" reads "Resume"
 void SetGameRunning(bool running);  // EmuScreen
 // The Game menu's Pause / Save State / Load State for the game screen (EmuScreen::update takes them each frame).

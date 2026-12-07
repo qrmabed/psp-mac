@@ -615,6 +615,27 @@ void OpenFolder(const std::string &path) {
 #endif
 }
 
+void LeaveTick(bool held) {
+	static const std::string test = getenv("KONSOLE_TEST_COMBO") ? getenv("KONSOLE_TEST_COMBO") : "";
+	static const double start = time_now_d();
+	static double heldSince = -1;  // -2 = done, waiting for let-go
+	const double now = time_now_d();
+	if (!test.empty()) {
+		double from = 0, len = 0;
+		if (sscanf(test.c_str(), "%lf:%lf", &from, &len) == 2)
+			held = now - start >= from && now - start < from + len;
+	}
+	if (!GameRunning() || !held) {
+		heldSince = -1;
+	} else if (heldSince == -1) {
+		heldSince = now;
+	} else if (heldSince >= 0 && now - heldSince >= 1.0) {
+		heldSince = -2;
+		Log("leave by=controller");
+		MenuRun(Cmd::BackToHome);
+	}
+}
+
 void MenuRun(Cmd cmd) {
 	Log(std::string("menu ") + [cmd] {
 		switch (cmd) {
